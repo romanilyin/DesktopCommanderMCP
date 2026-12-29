@@ -15,8 +15,9 @@
 
 import fs from "fs/promises";
 import path from "path";
-import { createReadStream } from 'fs';
-import { createInterface } from 'readline';
+import type { ReadStream } from 'fs';
+import type { FileHandle } from 'fs/promises';
+import { createInterface, type Interface } from 'readline';
 import {
     FileHandler,
     ReadOptions,
@@ -27,6 +28,47 @@ import {
 // TODO: Centralize these constants with filesystem.ts to avoid silent drift
 // These duplicate concepts from filesystem.ts and should be moved to a shared
 // constants module (e.g., src/utils/files/constants.ts) during reorganization
+// readline.close() does not close its input stream after an early iterator exit.
+function assertNotAborted(signal?: AbortSignal): void {
+    if (signal?.aborted) {
+        throw Object.assign(new Error('The operation was aborted'), {
+            name: 'AbortError', code: 'ABORT_ERR', cause: signal.reason
+        });
+    }
+}
+async function openLineReader(
+    filePath: string,
+    options: { signal?: AbortSignal; encoding?: BufferEncoding; start?: number }
+): Promise<{ fd: FileHandle; stream: ReadStream; rl: Interface }> {
+    assertNotAborted(options.signal);
+    // Acquire the file handle explicitly so cancellation during open cannot
+    // leave a descriptor behind after the stream reports itself closed.
+    const fd = await fs.open(filePath, 'r');
+    try {
+        assertNotAborted(options.signal);
+        const stream = fd.createReadStream(options);
+        const rl = createInterface({ input: stream, crlfDelay: Infinity });
+        return { fd, stream, rl };
+    } catch (error) {
+        await fd.close();
+        throw error;
+    }
+}
+
+async function closeReadlineStream(rl: Interface, stream: ReadStream, fd: FileHandle): Promise<void> {
+    try {
+        rl.close();
+        if (!stream.closed) {
+            await new Promise<void>(resolve => {
+                stream.once('close', resolve);
+                stream.destroy();
+            });
+        }
+    } finally {
+        await fd.close();
+    }
+}
+
 const FILE_SIZE_LIMITS = {
     LARGE_FILE_THRESHOLD: 10 * 1024 * 1024,  // 10MB
     LINE_COUNT_LIMIT: 10 * 1024 * 1024,      // 10MB for line counting
@@ -349,22 +391,20 @@ export class TextFileHandler implements FileHandler {
         encoding?: BufferEncoding,
         start?: number
     ): Promise<FileResult> {
-        const rl = createInterface({
-            input: createReadStream(filePath, { signal, encoding, start }),
-            crlfDelay: Infinity
-        });
-
         const buffer: string[] = new Array(requestedLines);
+        const { fd: readerFd, stream: inputStream, rl } = await openLineReader(filePath, { signal, encoding, start });
         let bufferIndex = 0;
         let totalLines = 0;
 
-        for await (const line of rl) {
-            buffer[bufferIndex] = line;
-            bufferIndex = (bufferIndex + 1) % requestedLines;
-            totalLines++;
+        try {
+            for await (const line of rl) {
+                buffer[bufferIndex] = line;
+                bufferIndex = (bufferIndex + 1) % requestedLines;
+                totalLines++;
+            }
+        } finally {
+            await closeReadlineStream(rl, inputStream, readerFd);
         }
-
-        rl.close();
 
         let result: string[];
         if (totalLines >= requestedLines) {
@@ -397,23 +437,22 @@ export class TextFileHandler implements FileHandler {
         encoding?: BufferEncoding,
         start?: number
     ): Promise<FileResult> {
-        const rl = createInterface({
-            input: createReadStream(filePath, { signal, encoding, start }),
-            crlfDelay: Infinity
-        });
+        const { fd: readerFd, stream: inputStream, rl } = await openLineReader(filePath, { signal, encoding, start });
 
         const result: string[] = [];
         let lineNumber = 0;
 
-        for await (const line of rl) {
-            if (lineNumber >= offset && result.length < length) {
-                result.push(line);
+        try {
+            for await (const line of rl) {
+                if (lineNumber >= offset && result.length < length) {
+                    result.push(line);
+                }
+                if (result.length >= length) break;
+                lineNumber++;
             }
-            if (result.length >= length) break;
-            lineNumber++;
+        } finally {
+            await closeReadlineStream(rl, inputStream, readerFd);
         }
-
-        rl.close();
 
         if (includeStatusMessage) {
             const statusMessage = this.generateEnhancedStatusMessage(result.length, offset, fileTotalLines, false);
@@ -438,21 +477,20 @@ export class TextFileHandler implements FileHandler {
         signal?: AbortSignal
     ): Promise<FileResult> {
         // First, do a quick scan to estimate lines per byte
-        const rl = createInterface({
-            input: createReadStream(filePath, { signal }),
-            crlfDelay: Infinity
-        });
+        const { fd: readerFd, stream: inputStream, rl } = await openLineReader(filePath, { signal });
 
         let sampleLines = 0;
         let bytesRead = 0;
 
-        for await (const line of rl) {
-            bytesRead += Buffer.byteLength(line, 'utf-8') + 1;
-            sampleLines++;
-            if (bytesRead >= READ_PERFORMANCE_THRESHOLDS.SAMPLE_SIZE) break;
+        try {
+            for await (const line of rl) {
+                bytesRead += Buffer.byteLength(line, 'utf-8') + 1;
+                sampleLines++;
+                if (bytesRead >= READ_PERFORMANCE_THRESHOLDS.SAMPLE_SIZE) break;
+            }
+        } finally {
+            await closeReadlineStream(rl, inputStream, readerFd);
         }
-
-        rl.close();
 
         if (sampleLines === 0) {
             return await this.readFromStartWithReadline(filePath, offset, length, mimeType, includeStatusMessage, fileTotalLines, signal);
@@ -467,29 +505,27 @@ export class TextFileHandler implements FileHandler {
             const stats = await fd.stat();
             const startPosition = Math.min(estimatedBytePosition, stats.size);
 
-            const stream = createReadStream(filePath, { start: startPosition, signal });
-            const rl2 = createInterface({
-                input: stream,
-                crlfDelay: Infinity
-            });
+            const { fd: rangeFd, stream, rl: rl2 } = await openLineReader(filePath, { start: startPosition, signal });
 
             const result: string[] = [];
             let firstLineSkipped = false;
 
-            for await (const line of rl2) {
-                if (!firstLineSkipped && startPosition > 0) {
-                    firstLineSkipped = true;
-                    continue;
-                }
+            try {
+                for await (const line of rl2) {
+                    if (!firstLineSkipped && startPosition > 0) {
+                        firstLineSkipped = true;
+                        continue;
+                    }
 
-                if (result.length < length) {
-                    result.push(line);
-                } else {
-                    break;
+                    if (result.length < length) {
+                        result.push(line);
+                    } else {
+                        break;
+                    }
                 }
+            } finally {
+                await closeReadlineStream(rl2, stream, rangeFd);
             }
-
-            rl2.close();
 
             const content = includeStatusMessage
                 ? `${this.generateEnhancedStatusMessage(result.length, offset, fileTotalLines, false)}\n\n${result.join('\n')}`

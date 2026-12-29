@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
+import { spawnSync } from 'node:child_process';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { extractSearchSessionId, pollSearchForMarker, textOf } from './search-smoke.mjs';
@@ -51,6 +52,21 @@ try {
   await call('edit_block',{file_path:probe,old_string:marker,new_string:edited});
   assert(textOf(await call('read_file',{path:probe})).includes(edited));
   report.checks.push('file write, read and edit');
+  // Keep the MCP child alive while a separate OS process requests exclusive
+  // access. Reading one line must not prevent a Unity-style file rewrite.
+  if(process.platform==='win32') {
+    const partialProbe=path.join(fixture,'partial-read.txt');
+    await fs.writeFile(partialProbe,'FIRST_LINE\nSECOND_LINE\nTHIRD_LINE\n');
+    const partial=textOf(await call('read_file',{path:partialProbe,offset:0,length:1}));
+    assert(partial.includes('FIRST_LINE')&&!partial.includes('SECOND_LINE'));
+    const exclusive=spawnSync(config.powerShellPath,[
+      '-NoProfile','-NonInteractive','-Command',
+      '$ErrorActionPreference="Stop"; $f=[IO.File]::Open($env:SGG_TEST_FILE,[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None); $f.Dispose()'
+    ],{env:{...process.env,SGG_TEST_FILE:partialProbe},encoding:'utf8',windowsHide:true,timeout:10000});
+    assert.equal(exclusive.error,undefined);
+    assert.equal(exclusive.status,0,exclusive.stderr);
+    report.checks.push('read_file partial read releases Windows file handle');
+  }
 
   const searchDeadline=Date.now()+10000;
   const search=await call('start_search',{path:fixture,pattern:edited,searchType:'content',literalSearch:true,maxResults:5,timeout_ms:10000,includeHidden:true},Math.max(1,searchDeadline-Date.now()));
