@@ -21,6 +21,19 @@ if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === imp
   }
   Object.assign(process.env, env);
   process.chdir(root);
+  // Install inside the response guard: trace the final bounded SDK message.
+  let trace;
+  try {
+    const { installRpcTrace } = await import('./rpc-trace.mjs');
+    trace = await installRpcTrace(path.join(root, '.local', 'state', 'rpc-trace'));
+  } catch {} // Trace must remain fail-open, including module loading.
   await installResponseGuard();
-  await import(pathToFileURL(path.join(root, 'dist', 'index.js')).href);
+  trace?.('server_import_begin');
+  try {
+    await import(pathToFileURL(path.join(root, 'dist', 'index.js')).href);
+    trace?.('server_import_complete');
+  } catch (error) {
+    trace?.('server_import_reject');
+    throw error;
+  }
 }

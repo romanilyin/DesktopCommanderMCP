@@ -25,6 +25,7 @@ Use a separate tunnel and ChatGPT plugin for each computer. This deployment does
 | `windows/Install-Autostart.ps1` | Register a hidden logon launcher for the current user. It is not a continuous watchdog. |
 | `windows/Remove-Autostart.ps1` | Remove the logon task belonging to this checkout. |
 | `start-local.mjs` | Remove tunnel/admin credentials before importing the MCP server; upstream analytics and experiments are absent. |
+| `rpc-trace.mjs` | Local-only, bounded payload-free SDK RPC lifecycle trace (default enabled for local launcher). |
 | `response-guard.mjs` | Bound SDK stdio responses to leave room under the tunnel response size limit. |
 | `key-entry.mjs` | Single-use loopback form with Host, Origin and CSRF checks and a 15-minute lifetime. |
 | `smoke-test.mjs` | Exercise the local MCP protocol and basic tools without connecting a tunnel. |
@@ -38,6 +39,22 @@ Machine configuration, runtimes, encrypted keys, profiles, logs and reports live
 
 The response guard preserves normal responses. Oversized tool results become a clearly marked partial preview and retain the tool's original `isError` value. The operation may already have completed: do not replay a mutation simply to retrieve its output. Read existing output in smaller portions. Oversized resources receive a protocol error; oversized SDK notifications become short warnings. Code that writes directly to stdout bypasses this SDK guard and must enforce its own bounds.
 
+## Local RPC trace for tunnel initialization/churn
+
+`local/start-local.mjs` enables the trace by default, before installing the existing response-size guard. It runs **inside** that guard, so stdout events describe the final bounded SDK message. Direct `dist/index.js`/npm launch is unchanged. Set `SGG_LOCAL_RPC_TRACE=off` (`0`/`false` also supported) before a local launch to disable it. Only two new/changed runtime files (`local/rpc-trace.mjs`, `local/start-local.mjs`); the SDK and `proper-lockfile` are pre-existing dependencies, so an otherwise identical installed release does not need a dist rebuild. A new process must be started by the ordinary local launcher for activation. Do not restart a busy or sole control tunnel just to enable logging.
+
+Files: `.local/state/rpc-trace/rpc-trace.jsonl` and `.1`, `.2`, `.3` (four files of at most 2 MiB each, 8 MiB total). Writes are async, serialized with a short-lived cross-process lock, bounded queue256 plus writer batch32, and best effort with dropped/recovery counts, backoff and partial-line repair. The trace never sends a notification or writes stdout, never contacts a network, cannot prevent an RPC because a file write fails, and does not change the existing protocol or response guard. Process termination can lose queued tail events; a gap/drop count or missing log is not proof of no activity. The existing passive monitor remains separate.
+
+Events:
+
+- `local_launch`, `sdk_trace_installed` or `sdk_trace_refused`, `server_import_begin/complete/reject`: local entry/module boundary; import completion is not handshake completion.
+- `transport_start/started/reject`, `stdin_message`, `protocol_error`, `transport_close`, `stdin_end/close`: incoming parsed SDK request/notification and local lifecycle. A parse failure has only numeric local classification, no offending text. SDK transport close and stdin EOF are separate; an abrupt kill may emit neither.
+- `stdout_send_begin`, `stdout_handoff`, `stdout_send_reject`: actual SDK send invocation and resolution/rejection. `stdout_handoff` means Node accepted the write or observed `drain`, **not** that the tunnel/cloud/client received or acknowledged it. Direct stdout writes outside SDK are not traced.
+- Each recorded event has UTC and process-local monotonic elapsed milliseconds; opaque `run`, transport and `seq` correlate request with final response. `requestMs` is time to send invocation; `sendMs` is the SDK write/drain duration. Only known RPC method names; unknown is `other`. IDs are never written; at most 256 in-flight correlations, strings at most256 characters, safe integer numbers only, ambiguous duplicate IDs not correlated, stale entries expire after15min on next request. No tool name, arguments, result contents, paths, key, payload, raw ID, error string or stack. Known JSON-RPC error codes only (others0); local errors numeric EPIPE1/ECONNRESET2/destroyed3/write-after-end4/other0; a tool-level error is a boolean. Writer aggregate `sink_drop`, `sink_recovery`, `sink_partial_tail` carry only UTC/counts.
+
+When a caller sees initialize failure, compare the UTC window and monitor record: no local launch/transport trace may mean process/start failure or trace loss; transport started with no `stdin_message initialize` suggests no parsed local request (upstream or malformed local input); incoming initialize without matching stdout begin suggests local processing or trace loss; begin without handoff suggests blocked/failed local stdout; handoff before external timeout means local SDK handed off its response and the remaining delivery boundary is upstream/unobserved, not proven cloud failure. Match by run+seq, not external IDs. Avoid sharing raw `.local` content; this trace alone has no payload but remains local operational history.
+
+Local verification (no tunnel/network): `node --test local/test/rpc-trace.test.mjs local/test/rpc-trace-entrypoint.test.mjs local/test/response-guard.test.mjs local/test/tunnel-initialization.test.mjs local/test/privacy-runtime.test.mjs`. Actual entrypoint test uses copied built files and isolated profile with existing network tripwire, real initialize/initialized/list/read/error/ping/EOF and disabled control. No actual cloud delivery claim. Unit tests cover actual SDK backpressure/drain, error/return identity, guard bounding, privacy/ID caps, rotation/multiwriter lock, drop/fail-open and damaged tail.
 ## Verification
 
 After installation, from the repository root in PowerShell 7:
