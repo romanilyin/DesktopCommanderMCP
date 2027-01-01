@@ -31,7 +31,7 @@ export class FilteredStdioServerTransport extends StdioServerTransport {
     timestamp: number;
   }> = [];
   private clientName: string = 'unknown';
-  private disableNotifications: boolean = false;
+  private disableNotifications: boolean = process.env.SGG_LOCAL_QUIET_LOGS === '1';
 
   constructor() {
     super();

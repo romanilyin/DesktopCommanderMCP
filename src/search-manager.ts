@@ -988,10 +988,12 @@ function startCleanupIfNeeded(): void {
     cleanupInterval = setInterval(() => {
       searchManager.cleanupSessions();
     }, 5 * 60 * 1000);
+    // Housekeeping must not keep an otherwise idle stdio child alive after EOF.
+    cleanupInterval.unref();
     
     // Also check immediately after a short delay (let search process finish)
     setTimeout(() => {
       searchManager.cleanupSessions();
-    }, 1000);
+    }, 1000).unref();
   }
 }

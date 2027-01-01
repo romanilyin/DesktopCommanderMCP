@@ -28,6 +28,19 @@ test('recovery requires confirmed absence and respects pause, ambiguity and retr
     $results.cooldown=Get-RuntimeRecoveryDecision $absent ($pending + @{attempts=@($now.AddSeconds(-59).ToString('o'))}) $now
     $results.expired=Get-RuntimeRecoveryDecision $absent ($pending + @{attempts=@($now.AddMinutes(-11).ToString('o'),$now.AddMinutes(-12).ToString('o'),$now.AddMinutes(-13).ToString('o'))}) $now
     $results.afterPause=Get-RuntimeRecoveryDecision $absent @{code='paused';absentSince=$now.AddMinutes(-5).ToString('o')} $now
+    $stall=@{statusKnown=$true;running=$true;healthy=$true;targetMatches=$true;stallSignal=$true;recoverDeliveryStall=$true;stallIdentity='fixture'}
+    $confirmed=@{code='delivery_stall_pending';observedAt=$now.AddSeconds(-45).ToString('o');stallIdentity='fixture'}
+    $results.stall=Get-RuntimeRecoveryDecision $stall $confirmed $now
+    foreach ($case in 'paused','statusKnown','running','healthy','targetMatches','stallSignal','recoverDeliveryStall','stallIdentity') {
+        $blocked=$stall.Clone(); $blocked[$case]=($case -eq 'paused')
+        $results['blocked'+$case]=Get-RuntimeRecoveryDecision $blocked $confirmed $now
+    }
+    $intermediate=$results.stall
+    foreach ($state in @(@{paused=$true},@{},$absent,@{statusKnown=$true;running=$true;healthy=$true})) {
+        $intermediate=Get-RuntimeRecoveryDecision $state $intermediate $now.AddMinutes(2)
+    }
+    $results.hourly=Get-RuntimeRecoveryDecision $stall $intermediate $now.AddMinutes(59)
+    $results.afterHour=Get-RuntimeRecoveryDecision $stall $intermediate $now.AddMinutes(60)
     $results | ConvertTo-Json -Depth 8 -Compress
   `;
   const result = spawnSync('pwsh.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
@@ -45,6 +58,11 @@ test('recovery requires confirmed absence and respects pause, ambiguity and retr
   assert.equal(r.budget.code, 'recovery_cooldown');
   assert.equal(r.degraded.code, 'running_degraded_no_restart');
   assert.equal(r.afterPause.code, 'absence_pending');
+  assert.equal(r.stall.action, 'restart_idle_runtime');
+  for (const [name, decision] of Object.entries(r)) if (name.startsWith('blocked')) assert.equal(decision.action, 'none', name);
+  assert.equal(r.hourly.code, 'delivery_stall_cooldown');
+  assert.equal(r.hourly.lastStallAttemptAt, r.stall.lastStallAttemptAt);
+  assert.equal(r.afterHour.code, 'delivery_stall_pending');
 });
 
 test('intentional Stop pauses recovery and scheduled Connect preserves the pause', { skip: process.platform !== 'win32' }, async () => {

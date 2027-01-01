@@ -21,7 +21,7 @@ test('text mode removes UI metadata while preserving tools and readable results,
     }));
     const probe = path.join(dir, 'probe.txt');
     await fs.writeFile(probe, 'UI_TEXT_MODE_OK\n');
-    const env = localMcpEnvironment({ ...process.env, HOME: dir, USERPROFILE: dir });
+    const env = localMcpEnvironment({ ...process.env, HOME: dir, USERPROFILE: dir, SGG_LOCAL_RPC_TRACE: 'off' });
     const client = new Client({ name: 'local-ui-preference-test', version: '1.0.0' }, { capabilities: {} });
     const transport = new StdioClientTransport({ command: process.execPath,
       args: [path.join(repo, 'local', 'start-local.mjs')], cwd: repo, env, stderr: 'pipe' });

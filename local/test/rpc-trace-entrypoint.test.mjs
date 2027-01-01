@@ -33,6 +33,7 @@ async function runFixture(fixture, disabled){
   }));
   const netAudit=path.join(root,'network.jsonl');await fs.writeFile(netAudit,'');
   const env=localMcpEnvironment({...process.env,HOME:home,USERPROFILE:home,SGG_NETWORK_AUDIT_FILE:netAudit});
+  delete env.SGG_LOCAL_QUIET_LOGS;
   if(disabled)env.SGG_LOCAL_RPC_TRACE='off';else delete env.SGG_LOCAL_RPC_TRACE;
   const child=spawn(process.execPath,['--import',pathToFileURL(path.join(repo,'local/test/fixtures/network-tripwire.mjs')).href,
     path.join(root,'local/start-local.mjs')],{cwd:root,env,stdio:['pipe','pipe','pipe'],windowsHide:true});
@@ -67,12 +68,14 @@ async function runFixture(fixture, disabled){
     child.stdin.write('PRIVATE_MALFORMED_X\n');
     assert((await request(5,'ping')).result);
     assert.deepEqual(invalid,[]);
+    assert(!messages.some(message=>message.method==='notifications/message'));
     if(!disabled){
       const deadline=Date.now()+5000;let rows=[];
       do{await wait(30);rows=await traceRows(root);}while(Date.now()<deadline&&!rows.some(x=>x.event==='stdout_handoff'&&x.method==='ping'));
       for(const event of ['local_launch','sdk_trace_installed','server_import_begin','transport_start','transport_started','stdin_message','stdout_handoff','protocol_error'])
         assert(rows.some(x=>x.event===event),event);
       const incoming=rows.find(x=>x.event==='stdin_message'&&x.method==='initialize');
+      if(process.platform==='win32')assert(rows.some(x=>x.event==='windows_async_stdout'));
       const outbound=rows.find(x=>x.event==='stdout_handoff'&&x.method==='initialize');
       assert.equal(incoming.seq,outbound.seq);assert.equal(incoming.run,outbound.run);
       assert(rows.some(x=>x.event==='stdin_message'&&x.method==='notifications/initialized'));

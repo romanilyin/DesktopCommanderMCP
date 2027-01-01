@@ -26,9 +26,23 @@ const methodName = value => METHODS.has(value) ? value : 'other';
 const statusCode = value => /^(?:[1-5][0-9]{2})$/.test(String(value)) ? String(value) : null;
 const knownValue = (value, allowed) => allowed.has(value) ? value : 'unknown';
 
-function label(labels, name) {
-  const match = new RegExp(`(?:^|,)${name}="((?:\\\\.|[^"\\\\])*)"`).exec(labels);
-  return match?.[1] ?? null;
+// Match the complete label set except latency_type. Extra dimensions such as
+// channel only participate in this transient key and are never journaled.
+function latencySeries(text) {
+  const fields = new Map();
+  const pattern = /([a-zA-Z_]\w*)="((?:\\.|[^"\\])*)"(?:,|$)/y;
+  while (pattern.lastIndex < text.length) {
+    const pair = pattern.exec(text);
+    if (!pair || fields.has(pair[1])) return null;
+    fields.set(pair[1], pair[2]);
+  }
+  const latency = fields.get('latency_type');
+  const rank = latency === 'poll_to_response' ? 2 : latency === 'enqueue_to_response' ? 1 : latency === undefined ? 0 : -1;
+  const status = statusCode(fields.get('tunnel_service_status'));
+  if (!status || rank < 0) return null;
+  fields.delete('latency_type');
+  const key = JSON.stringify([...fields].sort(([a], [b]) => a.localeCompare(b)));
+  return { key, method: methodName(fields.get('request_method')), status, rank };
 }
 
 /** Parse only a bounded, fixed set of Prometheus metrics. Every other label is discarded. */
@@ -38,17 +52,21 @@ export function summarizeMetrics(text) {
     dispatcherCapacity: null, lastSuccessfulPollTimestampSeconds: null,
     processStartTimestampSeconds: null,
   };
-  const empty = { status: 'unknown', gauges, counters: { commands: [], initializeCount: null } };
+  const empty = { status: 'unknown', gauges, counters: { commands: [], initializeCount: null, complete: false } };
   if (typeof text !== 'string' || text.length > 2_000_000) return empty;
-  const groups = new Map();
+  const series = new Map();
+  let complete = true;
   let recognized = false;
   for (const line of text.split(/\r?\n/)) {
     const metric = /^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{(.*)\})?\s+([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)\s*$/.exec(line);
-    if (!metric) continue;
+    if (!metric) {
+      if (/^command_end_to_end_latency_milliseconds_(count|sum)\b/.test(line)) complete = false;
+      continue;
+    }
     const [, name, labels = '', raw] = metric;
     const value = finiteNonnegative(Number(raw));
-    if (value === null) continue;
     if (GAUGE_NAMES.has(name)) {
+      if (value === null) continue;
       gauges[GAUGE_NAMES.get(name)] = value;
       recognized = true;
       continue;
@@ -56,14 +74,27 @@ export function summarizeMetrics(text) {
     const kind = name === 'command_end_to_end_latency_milliseconds_count' ? 'count'
       : name === 'command_end_to_end_latency_milliseconds_sum' ? 'sum' : null;
     if (!kind) continue;
-    const status = statusCode(label(labels, 'tunnel_service_status'));
-    if (!status) continue;
-    const method = methodName(label(labels, 'request_method'));
+    const parsed = latencySeries(labels);
+    if (!parsed || value === null) { complete = false; continue; }
+    // Both latency types describe the same deliveries. Select one count/sum pair
+    // per series before folding unrecognized methods into "other".
+    const { key, method, status, rank } = parsed;
+    const prior = series.get(key);
+    if (prior && prior.rank > rank) continue;
+    const selected = prior?.rank === rank ? prior : { method, status, rank };
+    if (selected[kind] !== undefined) { complete = false; continue; }
+    selected[kind] = value;
+    series.set(key, selected);
+    recognized = true;
+  }
+  const groups = new Map();
+  for (const { method, status, count, sum } of series.values()) {
+    if (!Number.isSafeInteger(count) || !Number.isFinite(sum)) complete = false;
     const key = `${method}\0${status}`;
     const group = groups.get(key) ?? { requestMethod: method, tunnelServiceStatus: status, count: 0, sumMilliseconds: 0 };
-    group[kind === 'count' ? 'count' : 'sumMilliseconds'] += value;
+    group.count += count ?? 0;
+    group.sumMilliseconds += sum ?? 0;
     groups.set(key, group);
-    recognized = true;
   }
   // Bound journal size even if a future server emits many status codes.
   const allCommands = [...groups.values()]
@@ -77,8 +108,10 @@ export function summarizeMetrics(text) {
       return priority(a) - priority(b) || a.requestMethod.localeCompare(b.requestMethod) ||
         a.tunnelServiceStatus.localeCompare(b.tunnelServiceStatus);
     }).slice(0, 128);
+  complete &&= groups.size > 0 && commands.length === groups.size &&
+    commands.every(group => Number.isSafeInteger(group.count)) && Number.isSafeInteger(initializeCount);
   return { status: recognized ? 'ok' : 'unknown', gauges,
-    counters: { commands, initializeCount: allCommands.length ? initializeCount : null } };
+    counters: { commands, initializeCount: allCommands.length ? initializeCount : null, complete } };
 }
 
 function isoDate(value) {
@@ -145,6 +178,78 @@ function probeState(sample, name) {
   if (value.state === 'ok') return { state: 'ok', statusCode: 200 };
   if (!PROBE_FAILURES.has(value.state)) return { state: 'unknown', statusCode: null };
   return { state: value.state, statusCode: statusCode(value.statusCode) ? Number(value.statusCode) : null };
+}
+
+const deadlineWindowMs = 60 * 60_000;
+const minimumSpanMs = 2 * 60_000;
+const freshDeadlineMs = 5 * 60_000;
+const validHash = value => typeof value === 'string' && /^[a-f0-9]{16}$/.test(value);
+
+function deliveryBaseline(sample, now) {
+  const mcp = health(sample);
+  const started = gauge(sample, 'processStartTimestampSeconds');
+  const poll = gauge(sample, 'lastSuccessfulPollTimestampSeconds');
+  const occupancy = gauge(sample, 'dispatcherOccupancy');
+  const capacity = gauge(sample, 'dispatcherCapacity');
+  const counters = sample?.metrics?.counters;
+  if (!Number.isFinite(now) || !PROBE_NAMES.every(name => sample?.probes?.[name]?.state === 'ok') ||
+      !['attached', 'ok'].includes(sample?.tunnelLog?.state) ||
+      mcp?.status !== 'ok' || mcp.state !== 'initialized' || mcp.childState !== 'running' ||
+      mcp.initialize?.ok !== true || !validHash(mcp.childGenerationHash) ||
+      !Number.isSafeInteger(mcp.initializeEpoch) || !(started > 0) || poll === null || poll < started ||
+      poll * 1000 > now || now - poll * 1000 > 60_000 ||
+      !Number.isSafeInteger(occupancy) || occupancy < 1 || !Number.isSafeInteger(capacity) || occupancy > capacity ||
+      sample.metrics.status !== 'ok' || counters?.complete !== true) return null;
+  // summarizeMetrics supplies bounded, deterministically ordered, complete series.
+  // A reset, a missing series or any completion invalidates the entire window.
+  return JSON.stringify([started, mcp.childGenerationHash, mcp.initializeEpoch, counters.commands]);
+}
+
+/** Volatile evidence only. A new monitor must observe a fresh, uninterrupted window. */
+export function createDeliveryStallDetector(intervalMs) {
+  let baseline = null;
+  let previousAt = null;
+  let deadlines = [];
+  return function observe(sample, events) {
+    const now = Date.parse(isoDate(sample?.observedAt));
+    const current = deliveryBaseline(sample, now);
+    const previous = previousAt;
+    previousAt = now;
+    if (!current || current !== baseline || sample.tunnelLog.state !== 'ok' ||
+        now <= previous || now - previous > intervalMs * 1.5) {
+      baseline = current;
+      deadlines = [];
+      return null;
+    }
+
+    deadlines = deadlines.filter(item => now - item.at <= deadlineWindowMs);
+    for (const event of events) {
+      if (event.event !== 'command_deadline_expired' || event.fallbackTime) continue;
+      const at = Date.parse(isoDate(event.at));
+      // Only accept events bracketed by consecutive valid observations. A late
+      // log chunk, a replay or a clock adjustment cannot backfill a new window.
+      if (!(at > previous && at <= now)) continue;
+      const ids = [event.commandRequestIdHash, event.requestIdHash].filter(validHash);
+      if (!ids.length || deadlines.some(item => ids.some(id => item.ids.includes(id)))) continue;
+      if (deadlines.length >= 256) {
+        deadlines = [];
+        return null;
+      }
+      deadlines.push({ at, ids });
+    }
+    if (deadlines.length < 3) return null;
+    const times = deadlines.map(item => item.at);
+    const first = Math.min(...times);
+    const last = Math.max(...times);
+    if (last - first < minimumSpanMs || now - last > freshDeadlineMs) return null;
+    return {
+      since: new Date(first).toISOString(),
+      lastDeadlineAt: new Date(last).toISOString(),
+      deadlineCount: deadlines.length,
+      processStartTimestampSeconds: gauge(sample, 'processStartTimestampSeconds'),
+      childGenerationHash: sample.health.childGenerationHash,
+    };
+  };
 }
 
 /** Compare two sanitized samples. Counter alerts require a positive interval delta. */
@@ -233,6 +338,7 @@ export function analyzeSample(current, previous = null) {
 
   // A process/child restart may reset counters. New incidents then start in the next interval.
   if (previous && current.metrics?.status === 'ok' && previous.metrics?.status === 'ok' &&
+      current.metrics.counters?.complete !== false && previous.metrics.counters?.complete !== false &&
       !processRestarted && !childRestarted) {
     const before = counterMap(previous);
     for (const [key, entry] of counterMap(current)) {

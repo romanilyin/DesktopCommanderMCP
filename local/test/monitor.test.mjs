@@ -54,7 +54,7 @@ function metricText(count) {
     `commands_poll_last_successful_timestamp_seconds ${now}`,
     'process_start_time_seconds 100',
     `command_end_to_end_latency_milliseconds_count{request_method="tools/call",tunnel_service_status="409",path="SECRET_PATH"} ${count}`,
-    `command_end_to_end_latency_milliseconds_sum{request_method="tools/call",tunnel_service_status="409"} ${count * 15}`,
+    `command_end_to_end_latency_milliseconds_sum{request_method="tools/call",tunnel_service_status="409",path="SECRET_PATH"} ${count * 15}`,
   ].join('\n') + '\n';
 }
 
@@ -237,6 +237,67 @@ test('INFO deadline drops surface despite green probes and unchanged counters, w
     }
     assert.equal(classifyTunnelLine(JSON.stringify({ level: 'info', msg: 'response deadline has not passed' }),
       new Date().toISOString()), null);
+  } finally {
+    await monitor?.release();
+    await closeServer(server);
+    await files.cleanup();
+  }
+});
+
+test('passive delivery stall status and one incident per episode require fresh uninterrupted evidence', async t => {
+  const files = await fixture();
+  const state = { count: 4 };
+  const { server, origin } = await startServer(state);
+  const statusFile = path.join(files.config.outputDir, 'status.json');
+  const status = async () => JSON.parse(await fs.readFile(statusFile, 'utf8'));
+  const drop = id => JSON.stringify({
+    time: new Date(Date.now() - 1000).toISOString(),
+    msg: 'command response deadline reached; dropping without posting a response SECRET_BODY',
+    request_id: `secret-request-${id}`, cmd_request_id: `secret-command-${id}`,
+  }) + '\n';
+  let monitor;
+  try {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-10-01T10:00:00Z') });
+    await fs.writeFile(files.config.healthUrlFile, origin);
+    await fs.writeFile(files.config.tunnelLogFile, '');
+    const config = { ...files.config, intervalMs: 60_000 };
+    monitor = await createMonitor(config);
+    const baseline = await monitor.poll();
+    assert.equal((await status()).deliveryStall, null);
+    const collect = async () => {
+      for (let id = 1; id <= 3; id++) {
+        t.mock.timers.tick(60_000);
+        await fs.appendFile(config.tunnelLogFile, drop(id) + drop(id));
+        await monitor.poll();
+        if (id < 3) assert.equal((await status()).deliveryStall, null);
+      }
+    };
+    await collect();
+    const signal = (await status()).deliveryStall;
+    assert.deepEqual(signal, {
+      since: '2026-10-01T10:00:59.000Z', lastDeadlineAt: '2026-10-01T10:02:59.000Z', deadlineCount: 3,
+      processStartTimestampSeconds: 100, childGenerationHash: baseline.health.childGenerationHash,
+    });
+    t.mock.timers.tick(60_000);
+    await monitor.poll();
+    assert.deepEqual((await status()).deliveryStall, signal);
+    state.count++;
+    t.mock.timers.tick(60_000);
+    await monitor.poll();
+    assert.equal((await status()).deliveryStall, null);
+    await collect();
+    assert.equal((await status()).deliveryStall.deadlineCount, 3);
+    await monitor.release();
+    monitor = await createMonitor(config);
+    t.mock.timers.tick(60_000);
+    await monitor.poll();
+    assert.equal((await status()).deliveryStall, null);
+    const text = await fs.readFile(path.join(config.outputDir, 'incidents.jsonl'), 'utf8');
+    const incidents = text.trim().split('\n').map(line => JSON.parse(line))
+      .filter(record => record.code === 'command_delivery_stall');
+    assert.equal(incidents.length, 2);
+    assert.deepEqual(incidents[0].evidence, signal);
+    assert.doesNotMatch(text, /SECRET_BODY|secret-request|secret-command|generation-secret-id/);
   } finally {
     await monitor?.release();
     await closeServer(server);

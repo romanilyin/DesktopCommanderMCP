@@ -23,7 +23,7 @@ await fs.writeFile(path.join(isolatedConfigDir,'config.json'),JSON.stringify({
 }));
 const client=new Client({name:'local-deployment-smoke-test',version:'1.0.0'});
 const transport=new StdioClientTransport({command:config.nodePath,args:[path.join(root,'local','start-local.mjs')],
-  env:{...process.env,HOME:isolatedHome,USERPROFILE:isolatedHome},stderr:'pipe'});
+  env:{...process.env,HOME:isolatedHome,USERPROFILE:isolatedHome,SGG_LOCAL_RPC_TRACE:'off'},stderr:'pipe'});
 let stderr='';
 transport.stderr?.on('data',chunk=>{stderr=(stderr+chunk.toString()).slice(-32000);});
 const report={date:new Date().toISOString(),hostname:os.hostname(),transport:'local stdio (no tunnel)',checks:[]};

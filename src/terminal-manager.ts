@@ -311,6 +311,7 @@ export class TerminalManager {
     return new Promise((resolve) => {
       let resolved = false;
       let periodicCheck: NodeJS.Timeout | null = null;
+      let timeout: NodeJS.Timeout | undefined;
 
       // Quick prompt patterns for immediate detection
       const quickPromptPatterns = />>>\s*$|>\s*$|\$\s*$|#\s*$/;
@@ -319,6 +320,7 @@ export class TerminalManager {
         if (resolved) return;
         resolved = true;
         if (periodicCheck) clearInterval(periodicCheck);
+        clearTimeout(timeout);
 
         // Add timing info if requested
         if (collectTiming) {
@@ -354,6 +356,7 @@ export class TerminalManager {
       // land on the next tick) is replayed rather than dropped.
       if (pendingProcessError) {
         forwardProcessError(pendingProcessError);
+        return;
       }
 
       childProcess.stdout.on('data', (data: any) => {
@@ -446,8 +449,8 @@ export class TerminalManager {
         }
       }, 100);
 
-      // Timeout fallback
-      setTimeout(() => {
+      // The timeout belongs to the initial wait, not to the session lifetime.
+      timeout = setTimeout(() => {
         session.isBlocked = true;
         exitReason = 'timeout';
         resolveOnce({

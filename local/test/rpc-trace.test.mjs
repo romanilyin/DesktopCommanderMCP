@@ -85,6 +85,70 @@ test('IDs bounded, ambiguous duplicate uncorrelated, unknown method and arbitrar
   assert.doesNotMatch(JSON.stringify(events),/PRIVATE_|987654321|x{100}/);
 });
 
+test('idle heartbeat requires a quiet live transport with complete correlations and drained sends', async context => {
+  const {events, sink} = records();
+  let now = 0, release;
+  const wait = () => new Promise(resolve => setTimeout(resolve, 40));
+  const idle = () => events.filter(x => x.event === 'transport_idle');
+  class Fake {
+    _readBuffer = { _buffer: Buffer.alloc(0) };
+    _stdin = { readableLength: 0 };
+    _stdout = { writableLength: 0 };
+    start() {}
+    send() { return new Promise(resolve => { release = resolve; }); }
+  }
+  patchRpcTransport(Fake, sink, { heartbeatMs: 5, clock: () => now });
+  const t = new Fake();
+  t.start();
+  context.after(() => t.onclose());
+  now = 119999;
+  await wait();
+  assert.equal(idle().length, 0);
+  t.onmessage(req(1));
+  now += 121000;
+  await wait();
+  assert.equal(idle().length, 0);
+  const pending = t.send(response(1));
+  now += 121000;
+  await wait();
+  assert.equal(idle().length, 0);
+  release();
+  await pending;
+  await wait();
+  assert.equal(idle().length, 0);
+  t._readBuffer._buffer = Buffer.from('{"id":"PRIVATE_UNTERMINATED');
+  now += 120000;
+  await wait();
+  assert.equal(idle().length, 0);
+  t._readBuffer._buffer = Buffer.alloc(0);
+  t._stdout.writableLength = 1;
+  await wait();
+  assert.equal(idle().length, 0);
+  t._stdout.writableLength = 0;
+  await wait();
+  const count = idle().length;
+  assert(count > 0);
+  assert.equal(idle()[0].idleMs, 120000);
+  assert.equal(idle()[0].transport, 1);
+  assert.equal(idle()[0].processPid, process.pid);
+  assert(Number.isSafeInteger(idle()[0].processStartSeconds));
+  assert.match(idle()[0].run, /^[0-9a-f]{16}$/);
+  t.onmessage(req('x'.repeat(300)));
+  now += 121000;
+  await wait();
+  assert.equal(idle().length, count);
+  const outbound = new Fake();
+  outbound.start();
+  const send = outbound.send(req(1, 'roots/list'));
+  release();
+  await send;
+  now += 121000;
+  await wait();
+  outbound.onclose();
+  assert.equal(idle().length, count);
+  assert.doesNotMatch(JSON.stringify(events), /PRIVATE_|x{100}/);
+});
+
 test('actual SDK backpressure waits for drain; trace does not alter wire bytes or parser error', async () => {
   const {events,sink}=sdkRecords;
   // Patch actual SDK base class once in this test process.

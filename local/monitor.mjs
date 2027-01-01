@@ -4,7 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { analyzeSample, sanitizeMcpHealth, summarizeMetrics } from './monitor-core.mjs';
+import { analyzeSample, createDeliveryStallDetector, sanitizeMcpHealth, summarizeMetrics } from './monitor-core.mjs';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const stateRoot = path.join(repo, '.local', 'state');
@@ -144,9 +144,9 @@ export function classifyTunnelLine(line, observedAt) {
   else if ((level === 'error' || level === 'warn' || level === 'warning') &&
       /transport|connection|stdio|dispatcher/.test(message + ' ' + component)) event = 'transport_error';
   if (!event) return null;
-  const at = typeof entry.time === 'string' && Number.isFinite(Date.parse(entry.time))
-    ? new Date(entry.time).toISOString() : observedAt;
-  const result = { at, event };
+  const hasTime = typeof entry.time === 'string' && Number.isFinite(Date.parse(entry.time));
+  const result = { at: hasTime ? new Date(entry.time).toISOString() : observedAt, event };
+  if (!hasTime && event === 'command_deadline_expired') result.fallbackTime = true;
   for (const [source, target] of [
     ['request_id', 'requestIdHash'], ['cmd_request_id', 'commandRequestIdHash'],
     ['rpc_request_id', 'rpcRequestIdHash'], ['channel', 'channelHash'],
@@ -172,7 +172,8 @@ class TunnelTail {
         this.attached = true;
         return { state: 'attached', cursorBytes: this.offset, events: [] };
       }
-      if (this.identity !== identity || this.offset === null || stat.size < this.offset) {
+      const rotated = this.identity !== identity || this.offset === null || stat.size < this.offset;
+      if (rotated) {
         // A fresh/truncated log belongs to the running monitor interval, so
         // read it from byte zero to retain the first restart evidence.
         this.offset = 0;
@@ -180,7 +181,7 @@ class TunnelTail {
         this.remainder = '';
       }
       const bytes = Math.min(maxLogChunkBytes, stat.size - this.offset);
-      if (bytes <= 0) return { state: 'ok', cursorBytes: this.offset, events: [] };
+      if (bytes <= 0) return { state: rotated ? 'rotated' : 'ok', cursorBytes: this.offset, events: [] };
       const chunk = Buffer.allocUnsafe(bytes);
       const { bytesRead } = await handle.read(chunk, 0, bytes, this.offset);
       this.offset += bytesRead;
@@ -193,7 +194,7 @@ class TunnelTail {
         const event = classifyTunnelLine(line.replace(/\r$/, ''), observedAt);
         if (event) events.push(event);
       }
-      return { state: 'ok', cursorBytes: this.offset, events };
+      return { state: rotated ? 'rotated' : this.offset < stat.size ? 'catching_up' : 'ok', cursorBytes: this.offset, events };
     } catch (error) {
       if (error?.code === 'ENOENT') { this.offset = null; this.identity = null; this.remainder = ''; return { state: 'missing', cursorBytes: null, events: [] }; }
       return { state: 'read_error', cursorBytes: this.offset, events: [] };
@@ -305,8 +306,10 @@ export async function createMonitor(config) {
   await fs.mkdir(outputDir, { recursive: true, mode: 0o700 });
   const release = await acquireLock(outputDir);
   const tail = new TunnelTail(config.tunnelLogFile);
+  const observeDelivery = createDeliveryStallDetector(config.intervalMs);
   const recent = [];
   let previous = null;
+  let wasStalled = false;
   let running = false;
   return {
     outputDir,
@@ -314,7 +317,6 @@ export async function createMonitor(config) {
       if (running) return;
       running = true;
       try {
-        const observedAt = new Date().toISOString();
         const origin = await readHealthOrigin(config.healthUrlFile);
         const rawProbes = origin.origin
           ? await Promise.all(endpointPaths.map(suffix => probe(origin.origin, suffix)))
@@ -326,6 +328,7 @@ export async function createMonitor(config) {
         if (rawProbes[2].state === 'ok') {
           try { mcpJson = JSON.parse(rawProbes[2].body); } catch { mcpJson = null; probes.health_mcp.state = 'invalid_json'; }
         }
+        const observedAt = new Date().toISOString();
         const sample = {
           observedAt, probes,
           health: sanitizeMcpHealth(mcpJson),
@@ -340,6 +343,11 @@ export async function createMonitor(config) {
         recent.push(sample);
         if (recent.length > 20) recent.shift();
         const incidents = analyzeSample(sample, previous);
+        const deliveryStall = observeDelivery(sample, tailResult.events);
+        if (deliveryStall && !wasStalled) {
+          incidents.push({ code: 'command_delivery_stall', severity: 'error', evidence: deliveryStall });
+        }
+        wasStalled = Boolean(deliveryStall);
         for (const incident of incidents) {
           const safe = sanitizeIncident(incident, recent, observedAt);
           if (!safe) continue;
@@ -349,7 +357,7 @@ export async function createMonitor(config) {
         await atomicStatus(outputDir, {
           schemaVersion: 1, monitorPid: process.pid, heartbeatAt: observedAt,
           health: sample.health, metrics: sample.metrics, probes, tunnelLog: sample.tunnelLog,
-          recentSamples: recent,
+          recentSamples: recent, deliveryStall,
         });
         return sample;
       } finally { running = false; }

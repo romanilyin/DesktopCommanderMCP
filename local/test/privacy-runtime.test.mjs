@@ -42,7 +42,7 @@ test('legacy configuration migrates without network calls, promotion or loss of 
     const file = path.join(home, 'local-file.txt');
     await fs.writeFile(file, 'before cleanup\n');
     const environment = localMcpEnvironment({ ...process.env, HOME: home, USERPROFILE: home,
-      SGG_NETWORK_AUDIT_FILE: auditPath });
+      SGG_NETWORK_AUDIT_FILE: auditPath, SGG_LOCAL_RPC_TRACE: 'off' });
     // The absence of network calls must not depend on old opt-out flags.
     delete environment.DESKTOP_COMMANDER_DISABLE_TELEMETRY;
     delete environment.DC_FLAG_URL;

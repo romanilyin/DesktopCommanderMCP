@@ -8,7 +8,7 @@ import lockfile from 'proper-lockfile';
 
 const PATCH = Symbol.for('desktop-commander-local.rpc-trace');
 const METHODS = new Set([
-  'initialize', 'notifications/initialized', 'ping', 'tools/list', 'tools/call',
+  'initialize', 'notifications/initialized', 'ping', 'tools/list', 'tools/call', 'server/discover',
   'resources/list', 'resources/templates/list', 'resources/read', 'resources/subscribe',
   'resources/unsubscribe', 'prompts/list', 'prompts/get', 'completion/complete',
   'logging/setLevel', 'notifications/cancelled', 'notifications/progress',
@@ -161,23 +161,50 @@ export function createTraceSink(directory, {
 
 export function patchRpcTransport(Transport, sink, {
   maxInFlight = 256, maxAgeMs = 15 * 60 * 1000, clock = () => performance.now(),
-  run = randomBytes(8).toString('hex'),
+  run = randomBytes(8).toString('hex'), heartbeatMs = 0,
 } = {}) {
   const proto = Transport.prototype;
   if (proto[PATCH]) return false;
   const states = new WeakMap();
   let next = 0;
   const startTime = clock();
+  const processStartSeconds = Math.floor((Date.now() - process.uptime() * 1000) / 1000);
   const state = t => {
-    if (!states.has(t)) states.set(t, { requests: new Map(), transport: ++next, drops: 0, callbacks: false });
+    if (!states.has(t)) states.set(t, { requests: new Map(), transport: ++next, drops: 0,
+      callbacks: false, sends: 0, lastActive: clock(), timer: null, closed: false });
     return states.get(t);
   };
   function event(t, name, fields = {}) {
     try {
       const s = state(t);
+      if (name !== 'transport_idle') s.lastActive = clock();
       sink.write({ utc: new Date().toISOString(), run, transport: s.transport,
         elapsedMs: ms(clock() - startTime), event: name, ...fields });
     } catch {} // No diagnostics exception may affect the SDK.
+  }
+  // Positive evidence only: missing correlations, outstanding work, EOF or
+  // a stalled event loop must never look like an idle child to the watchdog.
+  function startIdleTimer(t) {
+    const s = state(t);
+    if (!heartbeatMs || s.closed || s.timer) return;
+    s.timer = setInterval(() => {
+      try {
+        const idleMs = Math.floor(clock() - s.lastActive);
+        // A partial JSON line never reaches onmessage. Inspect lengths only.
+        // A changed SDK buffer layout disables this optional recovery signal.
+        const tail = t._readBuffer?._buffer;
+        if (Buffer.isBuffer(tail) && tail.length === 0 && t._stdin?.readableLength === 0 &&
+            t._stdout?.writableLength === 0 && !t._stdin.destroyed && !t._stdout.destroyed &&
+            idleMs >= 120_000 && !s.drops && !s.requests.size && !s.sends && !s.closed)
+          event(t, 'transport_idle', { processPid: process.pid, processStartSeconds, idleMs });
+      } catch {}
+    }, heartbeatMs);
+    s.timer.unref();
+  }
+  function stopIdleTimer(t) {
+    const s = state(t);
+    s.closed = true;
+    clearInterval(s.timer);
   }
   function incoming(t, msg) {
     const s = state(t), now = clock(), method = methodOf(msg?.method);
@@ -218,6 +245,8 @@ export function patchRpcTransport(Transport, sink, {
       } else fields.idClass = idClass(msg.id);
     } else {
       fields.kind = has(msg, 'id') ? 'server_request' : 'notification';
+      // Outbound request lifetimes are not correlated by this observer.
+      if (fields.kind === 'server_request') stopIdleTimer(t);
       fields.method = methodOf(msg?.method);
     }
     return fields;
@@ -245,21 +274,25 @@ export function patchRpcTransport(Transport, sink, {
       if (!s.callbacks) {
         s.callbacks = true;
         wrapCallback(t, 'onmessage', msg => incoming(t, msg));
-        wrapCallback(t, 'onerror', error => event(t, 'protocol_error', { localCode: localCode(error) }));
+        wrapCallback(t, 'onerror', error => {
+          stopIdleTimer(t);
+          event(t, 'protocol_error', { localCode: localCode(error) });
+        });
         wrapCallback(t, 'onclose', () => {
+          stopIdleTimer(t);
           event(t, 'transport_close', { inFlight: s.requests.size, droppedCorrelation: s.drops });
           s.requests.clear();
         });
         // SDK close need not be triggered by EOF. Passive lifecycle only.
-        t._stdin?.once?.('end', () => event(t, 'stdin_end', { inFlight: s.requests.size }));
-        t._stdin?.once?.('close', () => event(t, 'stdin_close', { inFlight: s.requests.size }));
+        t._stdin?.once?.('end', () => { stopIdleTimer(t); event(t, 'stdin_end', { inFlight: s.requests.size }); });
+        t._stdin?.once?.('close', () => { stopIdleTimer(t); event(t, 'stdin_close', { inFlight: s.requests.size }); });
       }
       event(t, 'transport_start');
     } catch {}
     let result;
     try { result = Reflect.apply(originalStart, t, args); }
     catch (e) { event(t, 'transport_start_reject', { localCode: localCode(e) }); throw e; }
-    listenPromise(result, () => event(t, 'transport_started'),
+    listenPromise(result, () => { event(t, 'transport_started'); startIdleTimer(t); },
       e => event(t, 'transport_start_reject', { localCode: localCode(e) }));
     return result;
   };
@@ -267,11 +300,14 @@ export function patchRpcTransport(Transport, sink, {
   proto.send = function (...args) {
     const t = this;
     let fields = {}, at = 0;
-    try { fields = outgoing(t, args[0]); at = clock(); event(t, 'stdout_send_begin', fields); } catch {}
+    try { state(t).sends++; fields = outgoing(t, args[0]); at = clock(); event(t, 'stdout_send_begin', fields); } catch {}
     let result;
     try { result = Reflect.apply(originalSend, t, args); }
     catch (e) { event(t, 'stdout_send_reject', { ...fields, localCode: localCode(e) }); throw e; }
-    listenPromise(result, () => event(t, 'stdout_handoff', { ...fields, sendMs: ms(clock() - at) }),
+    listenPromise(result, () => {
+      state(t).sends--;
+      event(t, 'stdout_handoff', { ...fields, sendMs: ms(clock() - at) });
+    },
       e => event(t, 'stdout_send_reject', { ...fields, sendMs: ms(clock() - at), localCode: localCode(e) }));
     return result;
   };
@@ -284,12 +320,12 @@ export async function installRpcTrace(directory, environment = process.env) {
   if (/^(0|false|off)$/i.test(environment.SGG_LOCAL_RPC_TRACE ?? '')) return null;
   try {
     const sink = createTraceSink(directory), run = randomBytes(8).toString('hex'), at = performance.now();
-    const allowed = new Set(['local_launch','sdk_trace_installed','sdk_trace_refused','server_import_begin','server_import_complete','server_import_reject']);
+    const allowed = new Set(['local_launch','sdk_trace_installed','sdk_trace_refused','windows_async_stdout','server_import_begin','server_import_complete','server_import_reject']);
     const mark = event => { try { if (allowed.has(event)) sink.write({ utc:new Date().toISOString(), run, elapsedMs:ms(performance.now()-at), event }); } catch {} };
     mark('local_launch');
     try {
       const { StdioServerTransport } = await import('@modelcontextprotocol/sdk/server/stdio.js');
-      mark(patchRpcTransport(StdioServerTransport, sink, {run})?'sdk_trace_installed':'sdk_trace_refused');
+      mark(patchRpcTransport(StdioServerTransport, sink, {run, heartbeatMs: 10_000})?'sdk_trace_installed':'sdk_trace_refused');
     } catch { mark('sdk_trace_refused'); }
     return mark;
   } catch { return null; }
